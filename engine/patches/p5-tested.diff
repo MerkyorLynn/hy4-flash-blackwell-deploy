@@ -1,0 +1,374 @@
+diff --git a/src/models/hy4flash/session.cpp b/src/models/hy4flash/session.cpp
+index 03c64bc..9858101 100644
+--- a/src/models/hy4flash/session.cpp
++++ b/src/models/hy4flash/session.cpp
+@@ -634,7 +634,14 @@ public:
+     }
+ 
+     // DFLY HOOK: --spec sets the window (DeepSeek's rule: 0 or 1 is plain decode), and the drafter's calls (dfly.hpp)
+-    int max_window() const override { return std::clamp(m_.spec(), 1, kMaxWindow); }
++    bool copy_drafts() const override {
++        static const bool enabled = [] {
++            const char* value = std::getenv("HY4_ADAPTIVE_LOOKUP");
++            return value && std::strcmp(value, "1") == 0;
++        }();
++        return enabled && m_.spec() <= 1;
++    }
++    int max_window() const override { return copy_drafts() ? 5 : std::clamp(m_.spec(), 1, kMaxWindow); }
+     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
+         const model::Result r = dfly_.draft_begin(anchor, pos, n, cache_, stream_, rope_on_ ? text_rope(pos) : pos);   // [vision]
+         early_window(anchor, pos);   // while the card runs the block
+diff --git a/src/program/serve/batch_round.cpp b/src/program/serve/batch_round.cpp
+index 0247c6b..6eb6f7d 100644
+--- a/src/program/serve/batch_round.cpp
++++ b/src/program/serve/batch_round.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ // src/program/serve/batch_round.cpp - the batch slots' rounds, for every model (docs/design/batching.md): each active slot's
+ // window, the rows the windows share, the groups that run as one batch through the model's sessions, then each slot's
+ // accepted drafts, grammar, logprobs, tokens out and next drafts.
+@@ -16,6 +17,8 @@ struct SlotWin {
+     int T = 1;
+     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
+     int match = 0;
++    int lookup_concurrency = 0;
++    double lookup_ms = 0.0;
+     std::vector<int32_t> win, out, history;
+     float chance[basalt::spec::DraftPolicy::kMaxT] = {};
+     Clock::time_point round0;
+@@ -32,15 +35,41 @@ struct SlotWin {
+ 
+ // The slot's next window: its anchor and the drafts its drafter left (as many as the draft policy takes, or as its drafter's
+ // own length rule keeps).
+-void Runtime::slot_window_begin(int b, SlotWin& w, int limit) {
++void Runtime::slot_window_begin(int b, SlotWin& w, int limit, int lookup_concurrency) {
+     BSlot& sl = bs[(size_t) b];
+     basalt::model::ModelSession& s = slot_session(b);
+     const int most = (int) std::min<int64_t>({(int64_t) s.max_window(), slot_context(b) - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit});
+-    const int own = s.own_window(sl.dprob, sl.n_dr);
+-    w.T = std::max(1, std::min(own > 0 ? own : bpolicy->window(sl.dprob, sl.n_dr), most));
++    const int own = lookup_concurrency ? 0 : s.own_window(sl.dprob, sl.n_dr);
++    w.T = lookup_concurrency ? 1 : std::max(1, std::min(own > 0 ? own : bpolicy->window(sl.dprob, sl.n_dr), most));
+     w.from_sfx = false;
+     w.match = 0;
+-    if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
++    w.lookup_concurrency = lookup_concurrency;
++    w.lookup_ms = 0.0;
++    if (lookup_concurrency > 0 && lookup_concurrency <= 4 && most >= 2) {
++        const auto begin = Clock::now();
++        auto& cost = sl.adaptive_lookup_cost[lookup_concurrency - 1];
++        const bool explore = cost.trials < 4 || sl.windows % 64 == 0;
++        const bool worth_it = !cost.plain_ms || !cost.verify_ms ||
++            cost.verify_ms < cost.plain_ms * (1.0 + cost.accepted);
++        if (explore || (worth_it && (lookup_concurrency == 1 || cost.acceptance > 0.55))) {
++            if (!sl.sfx) sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(2, 64, (size_t)o.max_context + 4096);
++            if (!sl.adaptive_lookup_synced) {
++                sl.sfx->reset();
++                for (int32_t tok : sl.ids) sl.sfx->append(tok);
++                sl.sfx->append(sl.x);
++                sl.adaptive_lookup_synced = true;
++            }
++            const int preferred = lookup_concurrency == 1 ?
++                (cost.acceptance >= 0.62 ? 4 : cost.acceptance >= 0.42 ? 3 : 2) : 1;
++            const int k = sl.sfx->propose(std::min(preferred, most - 1), sl.sbuf);
++            if (k >= (lookup_concurrency == 1 ? 2 : 1)) {
++                w.T = k + 1;
++                w.from_sfx = true;
++                w.match = sl.sfx->last_match();
++            }
++        }
++        w.lookup_ms = std::chrono::duration<double,std::milli>(Clock::now() - begin).count();
++    } else if (!lookup_concurrency && sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
+         const int k = sl.sfx->propose(most - 1, sl.sbuf);
+         w.match = sl.sfx->last_match();
+         if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0])) {
+@@ -155,10 +184,21 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
+             basalt::protocol::emit_text("BP " + std::to_string(b) +
+                                         logprob_fields(lp_rows.data() + (size_t) i * basalt::kernels::kLogprobStride, y, sl.lp_top) + "\n");
+         sl.ids.push_back(win_[(size_t) i]);
++        if (FILE* top1_trace = adaptive_pick_trace()) {
++            uint64_t hash = 14695981039346656037ull;
++            for (int32_t token : sl.ids) {
++                hash ^= uint32_t(token);
++                hash *= 1099511628211ull;
++            }
++            std::fprintf(top1_trace, "%d\t%lld\t%016llx\t%d\t%d\n", T, (long long)sl.p,
++                         (unsigned long long)hash, win_[(size_t)i], y);
++            std::fflush(top1_trace);
++        }
+         ++sl.produced;
+         ++sl.p;
+         sl.x = y;
+-        if (sl.sfx) sl.sfx->append(y);
++        if (w.lookup_concurrency >= 5) sl.adaptive_lookup_synced = false;
++        else if (sl.sfx) sl.sfx->append(y);
+         line += " " + std::to_string(y);
+         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
+         fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > ctx ? "length" : nullptr;
+@@ -170,7 +210,7 @@ bool Runtime::slot_window_accept(int b, SlotWin& w) {
+     w.a = a;
+     w.line = line;
+     w.fin = fin;
+-    w.want = fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
++    w.want = !w.lookup_concurrency && fin == nullptr && s.max_window() > 1 ? drafts_ahead(T, s.max_window()) : 0;
+     w.drafting = false;
+     return true;
+ }
+@@ -194,6 +234,21 @@ bool Runtime::slot_window_end(int b, SlotWin& w) {
+         if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
+         else bpolicy->observe_window(w.chance, T, a, ms);
+     }
++    if (w.lookup_concurrency > 0)
++        adaptive_window_trace(w.lookup_concurrency, T - 1, a, w.lookup_ms);
++    if (w.lookup_concurrency > 0 && w.lookup_concurrency <= 4) {
++        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count() + w.lookup_ms;
++        auto& cost = sl.adaptive_lookup_cost[w.lookup_concurrency - 1];
++        const auto update = [](double old, double value) { return old > 0.0 ? 0.9*old + 0.1*value : value; };
++        if (w.from_sfx) {
++            cost.verify_ms = update(cost.verify_ms, ms);
++            cost.accepted = 0.9*cost.accepted + 0.1*a;
++            cost.acceptance = 0.9*cost.acceptance + 0.1*double(a)/(T-1);
++            ++cost.trials;
++        } else {
++            cost.plain_ms = update(cost.plain_ms, ms);
++        }
++    }
+     if (fin != nullptr) {
+         std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,
+                     std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count(),
+@@ -241,7 +296,14 @@ bool Runtime::batch_round() {
+     std::vector<SlotWin> wins(act.size());
+     std::vector<int> rows(act.size());
+     const BSlot& s0 = bs[(size_t) act[0]];
+-    if (slot_session(act[0]).own_window(s0.dprob, s0.n_dr) > 0) {
++    if (slot_session(act[0]).copy_drafts() && std::getenv("HY4_ADAPTIVE_LOOKUP")) {
++        const int concurrency = (int)std::count_if(bs.begin(), bs.end(), [](const BSlot& sl) { return sl.active; });
++        const int limit = concurrency == 1 ? 5 : concurrency <= 4 ? 2 : 1;
++        for (int i = 0; i < n_act; ++i) {
++            slot_window_begin(act[(size_t)i], wins[(size_t)i], limit, concurrency);
++            rows[(size_t)i] = wins[(size_t)i].T;
++        }
++    } else if (slot_session(act[0]).own_window(s0.dprob, s0.n_dr) > 0) {
+         for (int i = 0; i < n_act; ++i) {
+             slot_window_begin(act[(size_t) i], wins[(size_t) i], cap);
+             rows[(size_t) i] = wins[(size_t) i].T;
+diff --git a/src/program/serve/session_engine.cpp b/src/program/serve/session_engine.cpp
+index 7ddf66e..4cca736 100644
+--- a/src/program/serve/session_engine.cpp
++++ b/src/program/serve/session_engine.cpp
+@@ -47,7 +47,9 @@ public:
+         // one policy for the solo windows and one for the batch windows, whose rounds cost differently
+         policy.emplace(session().max_window());
+         bpolicy.emplace(session().max_window());
+-        if (lookup_on()) sfx.emplace(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
++        const bool adaptive = adaptive_solo_lookup();
++        if (adaptive || lookup_on())
++            sfx.emplace(adaptive ? 2 : std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
+         if (o.batch > 0) {
+             bs.resize((size_t) o.batch);
+             slot_sampling.resize((size_t) o.batch);
+@@ -376,6 +378,11 @@ public:
+     std::optional<basalt::spec::DraftPolicy> policy;
+     /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
+     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
++    bool adaptive_solo_lookup() const {
++        const char* mode = std::getenv("HY4_ADAPTIVE_LOOKUP");
++        return mode && mode[0] == '1' && mode[1] == 0 && sessions_[0]->copy_drafts();
++    }
++    BSlot::LookupCost solo_lookup_cost;
+     std::optional<basalt::spec::SuffixDrafter> sfx;
+     /// --draft-log FILE, opened once.
+     FILE* draft_log() {
+@@ -420,6 +427,8 @@ public:
+     void seed_tiers() {}
+     void decode_state_begin() {
+         draws_ = 0;
++        trace_position_ = -1;
++        trace_hash_ = 14695981039346656037ull;
+         n_draft_ = 0;
+         drafts_.assign((size_t) max_window(), 0);
+         conf_.assign((size_t) max_window(), 0.0f);
+@@ -439,15 +448,34 @@ public:
+     }
+     int max_window() const { return rt_.session().max_window(); }
+     int draft_window() {
++        if (rt_.adaptive_solo_lookup()) return 1;
+         const int T = rt_.policy->window(conf_.data(), n_draft_);
+         return (int) std::max<int64_t>(1, std::min<int64_t>(T, runtime_.o.max_context - p));
+     }
+     // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
+     // expects more tokens per ms from it
+     void lookup_window(int& T, bool& from_sfx, int& sfx_match) {
++        lookup_ms_ = 0.0;
+         if (!rt_.sfx || first_window || ppl != nullptr) return;
+         const int most = (int) std::min<int64_t>(max_window(), runtime_.o.max_context - p);
+         if (most < 2) return;
++        if (rt_.adaptive_solo_lookup()) {
++            auto& cost = rt_.solo_lookup_cost;
++            const bool explore = cost.trials < 4 || windows % 64 == 0;
++            if (most >= 3 && (explore || !cost.plain_ms || !cost.verify_ms ||
++                             cost.verify_ms < cost.plain_ms * (1.0 + cost.accepted))) {
++                const auto begin = Clock::now();
++                const int preferred = cost.acceptance >= 0.62 ? 4 : cost.acceptance >= 0.42 ? 3 : 2;
++                const int k = rt_.sfx->propose(std::min(preferred, most - 1), sbuf_.data());
++                lookup_ms_ = std::chrono::duration<double, std::milli>(Clock::now() - begin).count();
++                if (k >= 2) {
++                    T = k + 1;
++                    from_sfx = true;
++                    sfx_match = rt_.sfx->last_match();
++                }
++            }
++            return;
++        }
+         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
+         sfx_match = rt_.sfx->last_match();
+         if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0])) return;
+@@ -469,6 +497,8 @@ public:
+     void upload_history(int) {}
+     void mark_before_run() {}
+     bool run_window(int T, int e0, int&) {
++        trace_rows_ = T;
++        trace_first_ = e0;
+         basalt::model::DecodeRequest d;
+         d.tokens = window.data();
+         d.n_tokens = T;
+@@ -512,7 +542,29 @@ public:
+     void stamp_before_commit() {}
+     // each row's pick is the draw of its own index, whatever the width of the window
+     bool commit(int keep, std::string&, int phase) {
+-        if (phase == 2) draws_ += (uint64_t) keep;
++        if (phase == 2) {
++            draws_ += (uint64_t) keep;
++            if (FILE* trace = adaptive_pick_trace()) {
++                if (trace_position_ < 0 && p >= 0 && p <= (int64_t) ids.size()) {
++                    for (int64_t i = 0; i < p; ++i) {
++                        trace_hash_ ^= uint32_t(ids[(size_t) i]);
++                        trace_hash_ *= 1099511628211ull;
++                    }
++                    trace_position_ = p;
++                }
++                if (trace_position_ == p) {
++                    for (int i = 0; i < keep; ++i) {
++                        const int32_t token = window[(size_t) i];
++                        trace_hash_ ^= uint32_t(token);
++                        trace_hash_ *= 1099511628211ull;
++                        if (i >= trace_first_)
++                            std::fprintf(trace, "%d\t%lld\t%016llx\t%d\t%d\n", trace_rows_, (long long) (p + i),
++                                         (unsigned long long) trace_hash_, token, outv[(size_t) i]);
++                    }
++                    trace_position_ += keep;
++                }
++            }
++        }
+         return true;
+     }
+     void on_token(int32_t tok) {
+@@ -523,7 +575,7 @@ public:
+     template <class After>
+     bool draft_next(int T, int a, int, int, bool, bool, bool will_draft, After& after_launch) {
+         n_draft_ = 0;
+-        if (!will_draft || max_window() < 2) return true;
++        if (rt_.adaptive_solo_lookup() || !will_draft || max_window() < 2) return true;
+         const int n = drafts_ahead(T, max_window());
+         if (basalt::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n); !r.ok()) {
+             if (r.status == basalt::model::Status::NotImplemented) return true;
+@@ -551,6 +603,20 @@ public:
+     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
+         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
+         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
++        if (rt_.adaptive_solo_lookup()) {
++            auto& cost = rt_.solo_lookup_cost;
++            const auto update = [](double old, double value) { return old > 0.0 ? 0.9 * old + 0.1 * value : value; };
++            if (from_sfx) {
++                cost.verify_ms = update(cost.verify_ms, ms);
++                cost.accepted = 0.9 * cost.accepted + 0.1 * a;
++                cost.acceptance = 0.9 * cost.acceptance + 0.1 * double(a) / (T - 1);
++                ++cost.trials;
++            } else {
++                cost.plain_ms = update(cost.plain_ms, ms);
++            }
++            adaptive_window_trace(1, T - 1, a, lookup_ms_);
++            return;
++        }
+         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
+         else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+     }
+@@ -561,6 +627,10 @@ public:
+     void decode_end() {}
+ 
+ private:
++    int trace_rows_ = 1, trace_first_ = 0;
++    int64_t trace_position_ = -1;
++    uint64_t trace_hash_ = 14695981039346656037ull;
++    double lookup_ms_ = 0.0;
+     Flow prepare_image() override;
+     Flow decode() override { return decode_loop(*this); }
+     bool release_room() override { return true; }
+@@ -582,6 +652,12 @@ private:
+     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
+     // a slot's prompt lookup history: the conversation, then the token its first window feeds
+     void slot_init(BSlot& sl) override {
++        if (rt_.session().copy_drafts() && std::getenv("HY4_ADAPTIVE_LOOKUP")) {
++            sl.sfx.reset();
++            sl.adaptive_lookup_synced = false;
++            for (auto& cost : sl.adaptive_lookup_cost) cost = {};
++            return;
++        }
+         if (!rt_.lookup_on()) return;
+         sl.sfx = std::make_unique<basalt::spec::SuffixDrafter>(std::max(1, runtime_.o.suffix_draft), 64,
+                                                                (size_t) runtime_.o.max_context + 4096);
+diff --git a/src/program/serve/state.hpp b/src/program/serve/state.hpp
+index 7d540c6..73ae19c 100644
+--- a/src/program/serve/state.hpp
++++ b/src/program/serve/state.hpp
+@@ -56,6 +56,28 @@
+ 
+ namespace basalt::program::serve {
+ 
++inline FILE* adaptive_pick_trace() {
++    static FILE* const stream = []() -> FILE* {
++        const char* path = std::getenv("HY4_ADAPTIVE_TOP1_TRACE");
++        if (!path || !*path) return nullptr;
++        FILE* f = std::fopen(path, "wx");
++        if (f) std::fputs("rows\tpos\tprefix\ttoken\targmax\n", f);
++        return f;
++    }();
++    return stream;
++}
++inline void adaptive_window_trace(int concurrency, int proposed, int accepted, double lookup_ms) {
++    static FILE* const stream = []() -> FILE* {
++        const char* path = std::getenv("HY4_ADAPTIVE_WINDOW_TRACE");
++        if (!path || !*path) return nullptr;
++        FILE* f = std::fopen(path, "wx");
++        if (f) std::fputs("concurrency\tproposed\taccepted\tlookup_us\n", f);
++        return f;
++    }();
++    if (stream)
++        std::fprintf(stream, "%d\t%d\t%d\t%.6f\n", concurrency, proposed, accepted, lookup_ms * 1000.0);
++}
++
+ namespace cli = basalt::program::cli;
+ using Clock = std::chrono::steady_clock;
+ using ImgKey = basalt::core::ConversationImageKey;
+@@ -293,6 +315,12 @@ public:
+         int32_t dr[basalt::spec::DraftPolicy::kMaxT] = {};
+         float dprob[basalt::spec::DraftPolicy::kMaxT] = {};
+         int n_dr = 0;
++        struct LookupCost {
++            double accepted = 0.0, acceptance = 0.55, plain_ms = 0.0, verify_ms = 0.0;
++            int trials = 0;
++        };
++        LookupCost adaptive_lookup_cost[4]{};
++        bool adaptive_lookup_synced = false;
+         std::unique_ptr<basalt::spec::SuffixDrafter> sfx;
+         int32_t sbuf[basalt::spec::DraftPolicy::kMaxT] = {};
+         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
+@@ -311,7 +339,7 @@ public:
+     /// The batch windows' draft policy, which the runtime sets up, and each slot's sampling (slot_set_sampling).
+     std::optional<basalt::spec::DraftPolicy> bpolicy{};
+     std::vector<basalt::kernels::SamplerParams> slot_sampling{};
+-    void slot_window_begin(int b, SlotWin& w, int limit);
++    void slot_window_begin(int b, SlotWin& w, int limit, int lookup_concurrency=0);
+     bool slot_window_finish(int b, SlotWin& w);
+     bool slot_window_accept(int b, SlotWin& w);
+     bool slot_window_end(int b, SlotWin& w);

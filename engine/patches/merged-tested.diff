@@ -1,0 +1,641 @@
+diff --git a/include/basalt/models/hy4flash/kernels.hpp b/include/basalt/models/hy4flash/kernels.hpp
+index d4ec6af..c3d310d 100644
+--- a/include/basalt/models/hy4flash/kernels.hpp
++++ b/include/basalt/models/hy4flash/kernels.hpp
+@@ -84,6 +84,7 @@ void mla_query(const void* w_kb, const float* q, const float* kv_raw, const floa
+ // A batched fp16 decode window has an independent cache for each row.
+ struct MlaF16Caches {
+     uint16_t* rows[8]{};
++    uint16_t* const* device_rows = nullptr;
+ };
+ void mla_query_batched(const void* w_kb, const float* q, const float* kv_raw, const float* kv_norm,
+                        const MlaArgs& a, const int32_t* pos, int n_tok, int ring, float* qcur,
+@@ -113,6 +114,19 @@ struct IndexerArgs {
+     int sec_h = 0, sec_w = 0;
+ };
+ 
++struct IndexerDecodeRow {
++    float* values;
++    float* gates;
++    uint16_t* pooled;
++};
++
++/// The MLA spans and sparse selector metadata of each independent decode row.
++void decode_attention_spans(const int32_t* positions, int rows, int arows, int window, int pool, int keep,
++                            int32_t* meta, int32_t* idx_meta, void* stream);
++void idx_pool_decode(const float* values, const float* gates, const float* ape, const float* norm_w, const IndexerArgs& a,
++                     int ring, int rows, const int32_t* positions, const IndexerDecodeRow* slots, void* stream);
++void idx_rope_decode(float* q, const IndexerArgs& a, const int32_t* positions, int rows, void* stream);
++
+ /// The pooled keys of n_groups consecutive groups of `pool` positions starting at first_pos (a multiple of `pool`): the rows of
+ /// position p are at cell p % ring of values and gates [ring][dim] (the projections of the normed keys; ring a multiple of
+ /// `pool`), ape [pool][dim]; pooled[d] = sum_j softmax_j(gates[j][d] + ape[j][d]) * values[j][d], normed by norm_w, its last
+@@ -131,7 +145,7 @@ void idx_select(const float* scores, int n_pool, int k, int pool, int tail0, int
+ /// The same for `rows` rows at once: row t has q[t][heads][dim], w[t][heads], and meta[t] = {pools, tail0, tail_n} (device); its scores
+ /// go to scores[t * stride ..] (stride >= max_pool), its cells to cells[t * cells_stride ..]. A row with pools <= k is left alone.
+ void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, const int32_t* meta, int max_pool, int rows, const IndexerArgs& a,
+-                     float* scores, int stride, void* stream);
++                     float* scores, int stride, void* stream, const IndexerDecodeRow* slots = nullptr);
+ void idx_select_rows(const float* scores, int stride, const int32_t* meta, int rows, int k, int pool, int32_t* cells, int cells_stride, void* stream);
+ 
+ /// y[t][r] = scale * w[r] . x[t] for r < rows over `cols` values, t < n_tok (w fp32 [rows][cols], cols % 4 == 0).
+diff --git a/src/models/hy4flash/kernels/indexer.cu b/src/models/hy4flash/kernels/indexer.cu
+index d30ac89..06cfcb5 100644
+--- a/src/models/hy4flash/kernels/indexer.cu
++++ b/src/models/hy4flash/kernels/indexer.cu
+@@ -39,11 +39,21 @@ __device__ __forceinline__ int axis_pos(const A& a, int cell, int i) {
+ 
+ // One block of `dim` threads: the pooled key of a group.
+ __global__ void pool_kernel(const float* __restrict__ values, const float* __restrict__ gates, const float* __restrict__ ape,
+-                            const float* __restrict__ norm_w, IndexerArgs a, int ring, int first_pos, __half* __restrict__ pooled) {
++                            const float* __restrict__ norm_w, IndexerArgs a, int ring, int first_pos, __half* __restrict__ pooled,
++                            const int32_t* positions, const IndexerDecodeRow* slots) {
+     __shared__ float row[128];
+     __shared__ float red[4];
+     const int d = threadIdx.x;
+-    const int group_pos = first_pos + blockIdx.x * a.pool;   // the group's first position
++    int group_pos = first_pos + blockIdx.x * a.pool;
++    if (slots) {
++        const int row_index = blockIdx.x;
++        const int p = positions[row_index];
++        if (p < 3 || (p - 3) % a.pool != 0) return;
++        group_pos = p - 3;
++        values = slots[row_index].values;
++        gates = slots[row_index].gates;
++        pooled = reinterpret_cast<__half*>(slots[row_index].pooled);
++    }
+     const int slot0 = group_pos % ring;
+     values += (size_t) slot0 * a.dim;
+     gates += (size_t) slot0 * a.dim;
+@@ -70,15 +80,16 @@ __global__ void pool_kernel(const float* __restrict__ values, const float* __res
+     pooled[(size_t) (group_pos / a.pool) * a.dim + d] = __float2half_rn(row[d]);
+ }
+ 
+-__global__ void rope_heads_kernel(float* __restrict__ q, IndexerArgs a, int pos0) {
++__global__ void rope_heads_kernel(float* __restrict__ q, IndexerArgs a, int pos0, const int32_t* positions) {
+     const int h = blockIdx.x, t = blockIdx.y, i = threadIdx.x;
+-    if (i < a.rope / 2) rot_pair(q + ((size_t) t * a.heads + h) * a.dim + a.dim - a.rope, i, a.rope, a.rope_base, axis_pos(a, pos0 + t, i));
++    if (i < a.rope / 2) rot_pair(q + ((size_t) t * a.heads + h) * a.dim + a.dim - a.rope, i, a.rope, a.rope_base, axis_pos(a, positions ? positions[t] : pos0 + t, i));
+ }
+ 
+ // A thread per pooled key.
+ // With `meta` ([row][3] = pools, tail0, tail_n) a row of blockIdx.y: its q and w, its pool count, its scores at row * stride.
+ __global__ void scores_kernel(const float* __restrict__ q, const float* __restrict__ w, const __half* __restrict__ pooled,
+-                              int n_pool, IndexerArgs a, float* __restrict__ scores, const int32_t* __restrict__ meta, int stride) {
++                              int n_pool, IndexerArgs a, float* __restrict__ scores, const int32_t* __restrict__ meta, int stride,
++                              const IndexerDecodeRow* slots) {
+     if (meta) {
+         const int row = blockIdx.y;
+         n_pool = meta[row * 3];
+@@ -86,6 +97,7 @@ __global__ void scores_kernel(const float* __restrict__ q, const float* __restri
+         q += (size_t) row * a.heads * a.dim;
+         w += (size_t) row * a.heads;
+         scores += (size_t) row * stride;
++        if (slots) pooled = reinterpret_cast<const __half*>(slots[row].pooled);
+     }
+     extern __shared__ float qs[];   // [heads][dim] and [heads]
+     for (int i = threadIdx.x; i < a.heads * a.dim; i += blockDim.x) qs[i] = q[i];
+@@ -115,8 +127,10 @@ __device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], u
+ }
+ 
+ __global__ void __launch_bounds__(128) scores_mma_kernel(const float* __restrict__ q, const float* __restrict__ w, const __half* __restrict__ pooled,
+-                                                         const int32_t* __restrict__ meta, int stride, float* __restrict__ scores) {
++                                                         const int32_t* __restrict__ meta, int stride, float* __restrict__ scores,
++                                                         const IndexerDecodeRow* slots) {
+     const int row = blockIdx.y, n_pool = meta[row * 3];
++    if (slots) pooled = reinterpret_cast<const __half*>(slots[row].pooled);
+     if ((int) blockIdx.x * 512 >= n_pool) return;
+     q += (size_t) row * 16 * 128;
+     w += (size_t) row * 16;
+@@ -281,22 +295,66 @@ __global__ void select_kernel(const float* __restrict__ scores, int n, int k, in
+ 
+ }  // namespace
+ 
++__global__ void decode_spans_kernel(const int32_t* positions, int rows, int arows, int window, int pool, int keep,
++                                    int32_t* meta, int32_t* idx_meta) {
++    const int t = threadIdx.x;
++    if (t >= rows) return;
++    const int pos = positions[t];
++    const int pools = pos / pool;
++    const bool sparse = window == 0 && pools > keep;
++    const int first = window ? max(0, pos + 1 - window) : 0;
++    const int tail = pos - pools * pool + 1;
++    const int count = sparse ? keep * pool + tail : pos + 1 - first;
++    meta[t] = first;
++    meta[arows + t] = count;
++    meta[2 * arows + t] = window || sparse ? 0 : count;
++    meta[3 * arows + t] = pos;
++    idx_meta[t * 3] = sparse ? pools : 0;
++    idx_meta[t * 3 + 1] = pools * pool;
++    idx_meta[t * 3 + 2] = tail;
++}
++
++__global__ void idx_ring_decode_kernel(const float* values, const float* gates, int dim, int ring,
++                                       const int32_t* positions, const IndexerDecodeRow* slots) {
++    const int row = blockIdx.x, d = threadIdx.x;
++    const size_t dst = (size_t) (positions[row] % ring) * dim + d;
++    const size_t src = (size_t) row * dim + d;
++    slots[row].values[dst] = values[src];
++    slots[row].gates[dst] = gates[src];
++}
++
++void decode_attention_spans(const int32_t* positions, int rows, int arows, int window, int pool, int keep,
++                            int32_t* meta, int32_t* idx_meta, void* stream) {
++    decode_spans_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(positions, rows, arows, window, pool, keep, meta, idx_meta);
++}
++
++void idx_pool_decode(const float* values, const float* gates, const float* ape, const float* norm_w, const IndexerArgs& a,
++                     int ring, int rows, const int32_t* positions, const IndexerDecodeRow* slots, void* stream) {
++    const auto st = (cudaStream_t) stream;
++    idx_ring_decode_kernel<<<rows, a.dim, 0, st>>>(values, gates, a.dim, ring, positions, slots);
++    pool_kernel<<<rows, a.dim, 0, st>>>(nullptr, nullptr, ape, norm_w, a, ring, 0, nullptr, positions, slots);
++}
++
++void idx_rope_decode(float* q, const IndexerArgs& a, const int32_t* positions, int rows, void* stream) {
++    rope_heads_kernel<<<dim3(a.heads, rows), 32, 0, (cudaStream_t) stream>>>(q, a, 0, positions);
++}
++
+ void idx_pool(const float* values, const float* gates, const float* ape, const float* norm_w, const IndexerArgs& a, int ring,
+               int first_pos, int n_groups, uint16_t* pooled, void* stream) {
+     if (a.dim != 128 || a.pool > 8 || ring % a.pool || first_pos % a.pool) throw std::invalid_argument("idx_pool: geometry");
+-    if (n_groups > 0) pool_kernel<<<n_groups, a.dim, 0, (cudaStream_t) stream>>>(values, gates, ape, norm_w, a, ring, first_pos, reinterpret_cast<__half*>(pooled));
++    if (n_groups > 0) pool_kernel<<<n_groups, a.dim, 0, (cudaStream_t) stream>>>(values, gates, ape, norm_w, a, ring, first_pos, reinterpret_cast<__half*>(pooled), nullptr, nullptr);
+     if (!stream) cudaStreamSynchronize(nullptr);
+ }
+ 
+ void idx_rope_heads(float* q, const IndexerArgs& a, int pos0, int n_tok, void* stream) {
+-    rope_heads_kernel<<<dim3(a.heads, n_tok), 32, 0, (cudaStream_t) stream>>>(q, a, pos0);
++    rope_heads_kernel<<<dim3(a.heads, n_tok), 32, 0, (cudaStream_t) stream>>>(q, a, pos0, nullptr);
+     if (!stream) cudaStreamSynchronize(nullptr);
+ }
+ 
+ void idx_scores(const float* q, const float* w, const uint16_t* pooled, int n_pool, const IndexerArgs& a, float* scores,
+                 void* stream) {
+     const size_t smem = ((size_t) a.heads * a.dim + a.heads) * sizeof(float);
+-    scores_kernel<<<(n_pool + 127) / 128, 128, smem, (cudaStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), n_pool, a, scores, nullptr, 0);
++    scores_kernel<<<(n_pool + 127) / 128, 128, smem, (cudaStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), n_pool, a, scores, nullptr, 0, nullptr);
+     if (!stream) cudaStreamSynchronize(nullptr);
+ }
+ 
+@@ -307,15 +365,15 @@ void idx_select(const float* scores, int n_pool, int k, int pool, int tail0, int
+ }
+ 
+ void idx_scores_rows(const float* q, const float* w, const uint16_t* pooled, const int32_t* meta, int max_pool, int rows, const IndexerArgs& a,
+-                     float* scores, int stride, void* stream) {
++                     float* scores, int stride, void* stream, const IndexerDecodeRow* slots) {
+     if (a.heads == 16 && a.dim == 128) {
+-        scores_mma_kernel<<<dim3((max_pool + 511) / 512, rows), 128, 0, (cudaStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), meta, stride, scores);
++        scores_mma_kernel<<<dim3((max_pool + 511) / 512, rows), 128, 0, (cudaStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), meta, stride, scores, slots);
+         if (!stream) cudaStreamSynchronize(nullptr);
+         return;
+     }
+     const size_t smem = ((size_t) a.heads * a.dim + a.heads) * sizeof(float);
+     scores_kernel<<<dim3((max_pool + 127) / 128, rows), 128, smem, (cudaStream_t) stream>>>(q, w, reinterpret_cast<const __half*>(pooled), 0, a, scores,
+-                                                                                             meta, stride);
++                                                                                             meta, stride, slots);
+     if (!stream) cudaStreamSynchronize(nullptr);
+ }
+ 
+diff --git a/src/models/hy4flash/kernels/mla.cu b/src/models/hy4flash/kernels/mla.cu
+index 5e8bce8..68b5266 100644
+--- a/src/models/hy4flash/kernels/mla.cu
++++ b/src/models/hy4flash/kernels/mla.cu
+@@ -297,7 +297,7 @@ __global__ void __launch_bounds__(kThreads) query_kernel(const uint8_t* __restri
+         return;
+     }
+     const int t = b - a.heads * tiles;
+-    if constexpr (Batched) cache = caches.rows[t];
++    if constexpr (Batched) cache = caches.device_rows ? caches.device_rows[t] : caches.rows[t];
+     cache_row(kv_raw, kv_norm, a, pos[t], ring, t, cache);
+ }
+ 
+@@ -424,7 +424,7 @@ __global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __re
+     const bool any = __syncthreads_or(tid < mqa::kChunk && row >= 0);
+     const size_t base = ((size_t) t * heads + head0) * max_ch;
+     if (any) {
+-        if constexpr (Batched) cache = reinterpret_cast<const uint8_t*>(caches.rows[t]);
++        if constexpr (Batched) cache = reinterpret_cast<const uint8_t*>(caches.device_rows ? caches.device_rows[t] : caches.rows[t]);
+         mqa::chunk<R, R, HB, 64>(true, cache, scale, qs, sc, rowid, ml + (base + c) * 2, (size_t) max_ch * 2,
+                                  op + (base + c) * mqa::kLatent, (size_t) max_ch * mqa::kLatent);
+     } else if (tid < HB) {
+diff --git a/src/models/hy4flash/session.cpp b/src/models/hy4flash/session.cpp
+index cf5a191..1fb18a5 100644
+--- a/src/models/hy4flash/session.cpp
++++ b/src/models/hy4flash/session.cpp
+@@ -222,6 +222,10 @@ public:
+             if (g) cudaGraphExecDestroy(g);
+         for (cudaGraphExec_t g : resident_gbx_)
+             if (g) cudaGraphExecDestroy(g);
++        for (const FullStepGraph& g : full_decode_graphs_) cudaGraphExecDestroy(g.exec);
++        if (full_decode_d_) cudaFree(full_decode_d_);
++        if (full_decode_h_) cudaFreeHost(full_decode_h_);
++        if (full_decode_copy_) cudaEventDestroy(full_decode_copy_);
+         if (joiner_.joinable()) {
+             {
+                 std::lock_guard<std::mutex> g(jm_);
+@@ -1383,6 +1387,24 @@ private:
+         bool selecting = false;
+         std::vector<int> pools_of(R, 0);
+         const int keep = g_.idx_top_k / g_.idx_pool - (g_.idx_select_tail ? 1 : 0);
++        if (full_decode_building_) {
++            const int ring = swa ? swa_ring() : 0;
++            MlaF16Caches caches;
++            caches.device_rows = full_decode_d_->caches[l];
++            if (phases & kCells) {
++                decode_attention_spans(full_decode_d_->positions, R, arows_, swa ? g_.window : 0,
++                                       g_.idx_pool, keep, meta_d_, iidx_meta_, stream_);
++                mla_query_batched(T(l, "attn_k_b.weight")->ptr, q_, kvraw_, F(l, "attn_kv_a_norm.weight"), a,
++                                  meta_d_ + 3 * arows_, R, ring, qcur_, caches, stream_);
++                if (!swa) indexer_full_decode(l, R, keep);
++            }
++            if ((phases & (kOutput | kAttend)) && !(phases & kTail)) {
++                const RowSpans spans{meta_d_, meta_d_ + arows_, swa ? nullptr : icells_,
++                                     swa ? 0 : cells_stride_, swa ? nullptr : meta_d_ + 2 * arows_};
++                mla_attend_batched(qcur_, caches, spans, R, F(l, "attn_sinks.weight"), a, ring,
++                                   std::min(max_cells(l), full_decode_ceiling_), attw_, olat_, stream_);
++            }
++        } else {
+         if (!shared_swa && (phases & kCells) && (phases & kDevMeta) && swa) {
+             swa_meta(pos_d_, R, g_.window, arows_, decode_meta, stream_);
+         } else if (!shared_swa && (phases & kCells)) {   // the cells and positions: a window replays only what comes before and after
+@@ -1523,6 +1545,7 @@ private:
+                 if (verify_batch) capture_->tensor("mla_latent", olat_, 'f', R, H * rank, stream_);
+             }
+         }
++        }
+         if (!(phases & kOutput)) return true;
+         heads_product(T(l, "attn_v_b.weight"), olat_, rank, H * rank, H, g_.v_dim, rank, R, vout_);
+         if (diag(l)) dump("attn_kqv-" + std::to_string(l), vout_, (int64_t) R * H * g_.v_dim);
+@@ -1597,6 +1620,32 @@ private:
+         });
+     }
+ 
++    void indexer_full_decode(int l, int R, int keep) {
++        const int D = g_.idx_dim, P = g_.idx_pool, E = g_.n_embd;
++        IndexerArgs a;
++        a.heads = g_.idx_heads;
++        a.dim = D;
++        a.pool = P;
++        a.rope_base = g_.rope_base;
++        a.eps = g_.rms_eps;
++        gemm(T(l, "indexer.attn_k.weight"), xn_, ik_, E, D, R);
++        bk::rms_norm_rows(ik_, F(l, "indexer.k_norm.weight"), ikn_, R, D, g_.rms_eps, stream_);
++        gemm(T(l, "indexer_compressor_value.weight"), ikn_, ivt_, D, D, R);
++        gemm(T(l, "indexer_compressor_gate.weight"), ikn_, igt_, D, D, R);
++        const IndexerDecodeRow* slots = full_decode_d_->index[l];
++        idx_pool_decode(ivt_, igt_, F(l, "indexer_compressor_ape.weight"), F(l, "indexer_compressor_norm.weight"),
++                        a, kRawRing, R, full_decode_d_->positions, slots, stream_);
++        const int max_pool = (full_decode_ceiling_ - 1) / P;
++        if (max_pool <= keep) return;
++        gemm(T(l, "indexer.attn_q_b.weight"), qan_, iq_, g_.q_lora, a.heads * D, R);
++        idx_rope_decode(iq_, a, full_decode_d_->positions, R, stream_);
++        f32_gemm_rows(xn_, F(l, "indexer.proj.weight"), a.heads, E,
++                      1.0f / std::sqrt((float)(D * a.heads)), R, iw_, stream_);
++        const int stride = (int)(m_.context() / P + 1);
++        idx_scores_rows(iq_, iw_, nullptr, iidx_meta_, max_pool, R, a, iscore_, stride, stream_, slots);
++        idx_select_rows(iscore_, stride, iidx_meta_, R, keep, P, icells_, cells_stride_, stream_);
++    }
++
+     // The Engram step of layer `l` on the streams of R rows, arows_ rows a step.
+     bool engram(int l, int64_t pos0, int R, const int32_t* tokens, std::string& err) {
+         float* x0 = X_;
+@@ -2039,12 +2088,15 @@ private:
+         early_pos_ = -1;
+     }
+ 
+-    bool engram_step(int l, int64_t pos0, int R, const int32_t* tokens, std::string& err, int off = 0) {
++    bool engram_step(int l, int64_t pos0, int R, const int32_t* tokens, std::string& err, int off = 0,
++                     float* prepared_rows = nullptr, float* prepared_valid = nullptr) {
+         const EngramInfo& en = m_.pack().engram;
+         int e = -1;
+         for (size_t k = 0; k < en.layers.size(); ++k)
+             if (en.layers[k] == l) e = (int) k;
+         if (e < 0) return true;
++        float* host_rows = prepared_rows ? prepared_rows : h_erows_;
++        float* host_valid = prepared_valid ? prepared_valid : h_evalid_;
+         // The prompt line reports a prompt, so a decode that follows one adds nothing to it.
+         const bool time_prompt = big_.rows != 0;
+         struct Lap {
+@@ -2062,7 +2114,7 @@ private:
+             for (int i = 0; i < 256; ++i) t[(size_t) i] = e4m3_to_f32((uint8_t) i);
+             return t;
+         }();
+-        if (eng_ev_) cudaEventSynchronize(eng_ev_);   // the last Engram layer's copies out of these host rows have landed
++        if (!prepared_rows && eng_ev_) cudaEventSynchronize(eng_ev_);   // the last Engram layer's copies out of these host rows have landed
+         Prefetch* pf = (size_t) e < pf_.size() ? &pf_[(size_t) e] : nullptr;
+         std::vector<uint8_t> own_raw;
+         const uint8_t* raw = nullptr;
+@@ -2077,7 +2129,7 @@ private:
+                     if (!collect(early_[(size_t) k].tk)) return false;
+                     early_[(size_t) k].collected = true;
+                 }
+-                h_evalid_[t] = pf->valid[(size_t) (off + t)];
++                host_valid[t] = pf->valid[(size_t) (off + t)];
+             }
+         } else {
+             std::vector<uint32_t> ids((size_t) R * n_cols);
+@@ -2087,7 +2139,7 @@ private:
+                 const int32_t p1 = pos >= 1 ? hist[(size_t) pos - 1] : -1, p2 = pos >= 2 ? hist[(size_t) pos - 2] : -1;
+                 float valid = 1.f;
+                 engram_ids(en, e, tokens[t], p1, p2, pos, false, ids.data() + (size_t) t * n_cols, valid);
+-                h_evalid_[t] = valid;
++                host_valid[t] = valid;
+             }
+             own_raw.resize((size_t) R * n_cols * W);
+             ngram::PleReader& rd = m_.engram_reader();
+@@ -2110,10 +2162,10 @@ private:
+         };
+         const double norm_start = time_prompt ? now_ms() : 0;
+         for (int t = 0; t < R; ++t) {
+-            const float valid = h_evalid_[t];
++            const float valid = host_valid[t];
+             const uint8_t* trow = rows_of(t);
+             for (int c = 0; c < n_cols; ++c) {
+-                float* row = h_erows_ + ((size_t) t * n_cols + c) * W;
++                float* row = host_rows + ((size_t) t * n_cols + c) * W;
+                 const uint8_t* src = trow + (size_t) c * W;
+                 float ss = 0.f;
+                 for (int d = 0; d < W; ++d) {
+@@ -2125,16 +2177,21 @@ private:
+             }
+         }
+         if (time_prompt) t_eng_norm_ms_ += now_ms() - norm_start;
+-        put_f32(erows_, h_erows_, (int64_t) R * n_cols * W);
+-        put_f32(evalid_, h_evalid_, R);
++        if (prepared_rows) return true;
++        put_f32(erows_, host_rows, (int64_t) R * n_cols * W);
++        put_f32(evalid_, host_valid, R);
+         if (!eng_ev_) cudaEventCreateWithFlags(&eng_ev_, cudaEventDisableTiming);
+         cudaEventRecord(eng_ev_, stream_);
+-        gemm(T(l, "engram_kv.weight"), erows_, ekv_, n_cols * W, 5 * g_.n_embd, R);
++        apply_engram_rows(l, R, n_cols * W, erows_, evalid_);
++        return true;
++    }
++
++    void apply_engram_rows(int l, int R, int width, const float* rows, const float* valid) {
++        gemm(T(l, "engram_kv.weight"), rows, ekv_, width, 5 * g_.n_embd, R);
+         EngramArgs a;
+         a.n_embd = g_.n_embd;
+         engram_apply(ekv_, F(l, "engram_kv_b.weight"), F(l, "engram_gate.weight"), F(l, "engram_pre_gamma.weight"),
+-                     F(l, "engram_hc_scale.weight"), evalid_, R, a, X_, stream_);
+-        return true;
++                     F(l, "engram_hc_scale.weight"), valid, R, a, X_, stream_);
+     }
+ 
+     bool ffn(int l, int R, std::string& err) {
+@@ -2304,7 +2361,7 @@ private:
+     bool replay(int l, int R, int part, Fn&& body, std::string& err) { return replay_in(gx_, l, R, part, body, err); }
+     template <class Fn>
+     bool replay_in(std::vector<cudaGraphExec_t>& set, int l, int R, int part, Fn&& body, std::string& err) {
+-        if (capture_ && capture_->dumping()) {
++        if (full_decode_building_ || (capture_ && capture_->dumping())) {
+             body();
+             return true;
+         }
+@@ -3061,6 +3118,146 @@ private:
+         put_i32(swa_decode_d_, swa_decode_h_, 4 * kMaxWindow);
+     }
+ 
++    static constexpr int kFullGraphLayers = 42;
++    struct FullDecodeInputs {
++        int32_t positions[kMaxWindow];
++        uint16_t* caches[kFullGraphLayers][kMaxWindow];
++        IndexerDecodeRow index[kFullGraphLayers][kMaxWindow];
++    };
++    struct FullStepGraph {
++        int rows;
++        int ceiling;
++        bool batch;
++        const float* input;
++        const Scratch* workspace;
++        cudaGraphExec_t exec;
++    };
++    FullDecodeInputs *full_decode_h_ = nullptr, *full_decode_d_ = nullptr;
++    std::vector<FullStepGraph> full_decode_graphs_;
++    cudaEvent_t full_decode_copy_ = nullptr;
++    bool full_decode_meta_in_flight_ = false;
++    size_t full_decode_engram_rows() const {
++        const EngramInfo& en = m_.pack().engram;
++        return (size_t) kMaxWindow * en.n_cols() * en.row_values;
++    }
++    float* full_decode_engram(FullDecodeInputs* inputs, size_t layer) const {
++        return reinterpret_cast<float*>(inputs + 1) + layer * (full_decode_engram_rows() + kMaxWindow);
++    }
++    bool full_decode_building_ = false;
++    int full_decode_ceiling_ = 0;
++    const bool full_decode_enabled_ = [] {
++        const char* mode = std::getenv("HY4_FULL_STEP_GRAPH");
++        return mode && std::strcmp(mode, "1") == 0;
++    }();
++
++    bool can_graph_full_decode(int R, int head_rows) const {
++        if (!full_decode_enabled_ || !graphs_ || !gpu_w4a16_ || !batched_attn_ || rope_on_ || f32() || fp8() ||
++            lossy_ || m_.spec() > 1 ||
++            R < 1 || R > kMaxWindow || head_rows != R || g_.n_layers > kFullGraphLayers ||
++            (capture_ && (capture_->dumping() || capture_->routing()))) return false;
++        if (bsegs_.empty()) return R == 1;
++        return bsegs_.size() == (size_t)R && std::all_of(bsegs_.begin(), bsegs_.end(), [](const Seg& sg) {
++            return sg.rows == 1 && sg.head == 1;
++        });
++    }
++
++    template <class Fn>
++    bool full_decode_graph(int R, int64_t pos0, const int32_t* tokens, Fn&& forward, std::string& err) {
++        const EngramInfo& en = m_.pack().engram;
++        const size_t engram_rows = full_decode_engram_rows();
++        const size_t bytes = sizeof(FullDecodeInputs) + en.layers.size() * (engram_rows + kMaxWindow) * sizeof(float);
++        if (!full_decode_h_) {
++            cudaError_t rc = cudaMalloc((void**)&full_decode_d_, bytes);
++            if (rc == cudaSuccess)
++                rc = cudaHostAlloc((void**)&full_decode_h_, bytes, cudaHostAllocDefault);
++            if (rc == cudaSuccess)
++                rc = cudaEventCreateWithFlags(&full_decode_copy_, cudaEventDisableTiming);
++            if (rc != cudaSuccess) {
++                if (full_decode_d_) cudaFree(full_decode_d_);
++                if (full_decode_h_) cudaFreeHost(full_decode_h_);
++                full_decode_d_ = nullptr;
++                full_decode_h_ = nullptr;
++                err = std::string("full decode metadata: ") + cudaGetErrorString(rc);
++                return false;
++            }
++            std::memset(full_decode_h_, 0, bytes);
++        }
++        if (full_decode_meta_in_flight_ && cudaEventSynchronize(full_decode_copy_) != cudaSuccess) {
++            err = "previous full decode metadata transfer failed";
++            return false;
++        }
++        for (size_t e = 0; e < en.layers.size(); ++e) {
++            float* host = full_decode_engram(full_decode_h_, e);
++            if (!engram_step(en.layers[e], pos0, R, tokens, err, 0, host, host + engram_rows)) return false;
++        }
++        int needed = 0;
++        for (int row = 0; row < R; ++row) {
++            const Session& slot = bsegs_.empty() ? *this : *seg_of(row).s;
++            const int position = (int)row_pos(pos0, row);
++            full_decode_h_->positions[row] = position;
++            needed = std::max(needed, position + 1);
++            for (int layer = 0; layer < g_.n_layers; ++layer) {
++                full_decode_h_->caches[layer][row] = reinterpret_cast<uint16_t*>(slot.cache_[layer]);
++                if (!g_.swa[layer])
++                    full_decode_h_->index[layer][row] = {slot.ival_[layer], slot.igate_[layer], slot.ipool_[layer]};
++            }
++        }
++        const int keep = g_.idx_top_k / g_.idx_pool - (g_.idx_select_tail ? 1 : 0);
++        const int short_limit = (keep + 1) * g_.idx_pool;
++        const int context = (int)m_.context();
++        int ceiling = context;
++        for (const int boundary : {64, 128, 256, 512, short_limit, 4096, 16384, 32768, context})
++            if (needed <= boundary) ceiling = std::min(ceiling, boundary);
++        full_decode_ceiling_ = ceiling;
++        const bool batch = !bsegs_.empty();
++        const auto graph = std::find_if(full_decode_graphs_.begin(), full_decode_graphs_.end(), [&](const FullStepGraph& g) {
++            return g.rows == R && g.ceiling == ceiling && g.batch == batch && g.input == X_ && g.workspace == sc_.get();
++        });
++        const cudaError_t copied = cudaMemcpyAsync(full_decode_d_, full_decode_h_, bytes,
++                                                   cudaMemcpyHostToDevice, stream_);
++        if (copied != cudaSuccess) {
++            err = std::string("copying full decode metadata: ") + cudaGetErrorString(copied);
++            return false;
++        }
++        full_decode_meta_in_flight_ = true;
++        if (cudaEventRecord(full_decode_copy_, stream_) != cudaSuccess) {
++            err = "recording full decode metadata transfer failed";
++            return false;
++        }
++        cudaGraphExec_t exec = graph == full_decode_graphs_.end() ? nullptr : graph->exec;
++        if (!exec) {
++            const cudaError_t begin = cudaStreamBeginCapture(stream_, cudaStreamCaptureModeRelaxed);
++            if (begin != cudaSuccess) {
++                err = std::string("begin full decode capture: ") + cudaGetErrorString(begin);
++                return false;
++            }
++            float *entry_x = X_, *entry_xn = Xn_;
++            bool ok = false;
++            full_decode_building_ = true;
++            try { ok = forward(); }
++            catch (const std::exception& ex) { err = ex.what(); }
++            full_decode_building_ = false;
++            cudaGraph_t captured = nullptr;
++            const cudaError_t end = cudaStreamEndCapture(stream_, &captured);
++            const cudaError_t instantiate = ok && end == cudaSuccess ?
++                cudaGraphInstantiateWithFlags(&exec, captured, 0) : end;
++            if (captured) cudaGraphDestroy(captured);
++            if (!ok || instantiate != cudaSuccess) {
++                X_ = entry_x;
++                Xn_ = entry_xn;
++                if (err.empty()) err = std::string("capture full decode: ") + cudaGetErrorString(instantiate);
++                return false;
++            }
++            if (full_decode_graphs_.size() >= 6) {
++                cudaGraphExecDestroy(full_decode_graphs_.front().exec);
++                full_decode_graphs_.erase(full_decode_graphs_.begin());
++            }
++            full_decode_graphs_.push_back({R, ceiling, batch, entry_x, sc_.get(), exec});
++            basalt::log::info("hy4flash", "captured full resident decode graph R=%d ceiling=%d", R, ceiling);
++        }
++        return cudaGraphLaunch(exec, stream_) == cudaSuccess || (err = "full decode graph launch failed", false);
++    }
++
+     bool run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
+         // Codec changes must be selected consistently for the entire window.
+         gpu_w4a16_ = R <= kMaxWindow && tier_ && sc_ && g_.n_expert == 512 && g_.n_used == 16 &&
+@@ -3098,19 +3295,41 @@ private:
+                 return false;
+             }
+         put_f32(e_, h_e_, (int64_t) R * E);
+-        if (graphs_) {   // the window's first position, for the graphs' row spans (sliding-window layers)
++        const bool full_graph = can_graph_full_decode(R, head_rows);
++        static const bool report_p1 = std::getenv("HY4_FULL_STEP_GRAPH_DIAG") != nullptr;
++        static bool reported_p1[kMaxWindow + 1]{};
++        if (report_p1 && R >= 1 && R <= kMaxWindow && !reported_p1[R]) {
++            reported_p1[R] = true;
++            basalt::log::info("hy4flash", "P1 eligibility R=%d eligible=%d enabled=%d graphs=%d resident=%d batched=%d rope=%d f32=%d fp8=%d lossy=%d spec=%d engram=%d layers=%d head=%d segments=%d",
++                              R, int(full_graph), int(full_decode_enabled_), int(graphs_), int(gpu_w4a16_),
++                              int(batched_attn_), int(rope_on_), int(f32()), int(fp8()), lossy_!=nullptr, m_.spec(),
++                              (int)m_.pack().engram.layers.size(), g_.n_layers, head_rows, (int)bsegs_.size());
++        }
++        if (graphs_ && !full_graph) {   // the window's first position, for the graphs' row spans (sliding-window layers)
+             *pos_h_ = (int32_t) pos0;
+             cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
+             prepare_decode_swa(R, pos0);
+         }
++        auto forward = [&]() -> bool {
+         fill_streams(e_, E, R, X_, stream_);
+         if (!m_.diag_dump().empty()) dump("hc_init", X_, (int64_t) R * 4 * E);
+-        ring_join();
+-        ring_layer_[0] = ring_layer_[1] = -1;
++        if (!full_decode_building_) {
++            ring_join();
++            ring_layer_[0] = ring_layer_[1] = -1;
++        }
+         for (int l = 0; l < g_.n_layers; ++l) {
+             if (capture_) capture_->layer(l);
+-            ring_ahead(l, R);
+-            if (!engram(l, pos0, R, tokens, err)) return false;
++            if (full_decode_building_) {
++                const EngramInfo& en = m_.pack().engram;
++                const auto layer = std::find(en.layers.begin(), en.layers.end(), l);
++                if (layer != en.layers.end()) {
++                    const float* device = full_decode_engram(full_decode_d_, layer - en.layers.begin());
++                    apply_engram_rows(l, R, en.n_cols() * en.row_values, device, device + full_decode_engram_rows());
++                }
++            } else {
++                ring_ahead(l, R);
++                if (!engram(l, pos0, R, tokens, err)) return false;
++            }
+             if (diag(l) && !g_.swa.empty() && l >= 1) dump("engram_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
+             if (graphs_ && l >= g_.n_dense) {
+                 if (!(bsegs_.empty() ? layer_replayed(l, pos0, R, hc, err) : layer_batched(l, pos0, R, hc, err))) return false;
+@@ -3139,31 +3358,45 @@ private:
+             if (capture_ && capture_->dumping()) capture_->tensor("layer_out", X_, 'f', R, 4 * E, stream_);
+             if (!m_.diag_dump().empty()) dump("l_out-" + std::to_string(l), X_, (int64_t) R * 4 * E);
+         }
+-        if (!join_moe(err)) return false;
+-        if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
++        if (!full_decode_building_) {
++            if (!join_moe(err)) return false;
++            if (tier_) tier_->pump(-1, core::ExpertTier::kAllPieces);
++        }
+         if (head_rows > 0) {
+             const float* x = X_ + (size_t) (R - head_rows) * 4 * E;
+             bk::hc_mixes_plain(x, (const float*) m_.tensor("output_hc_fn.weight")->ptr, (const float*) m_.tensor("output_hc_scale.weight")->ptr,
+                                (const float*) m_.tensor("output_hc_base.weight")->ptr, head_rows, 4, hc, hcws_, coef_, stream_);
+             bk::hc_pre(x, coef_, bk::hc_plain_coef_stride(4), head_rows, E, cur_, stream_);
+             bk::rms_norm_rows(cur_, (const float*) m_.tensor("output_norm.weight")->ptr, fin_, head_rows, E, g_.rms_eps, stream_);
+-            if (bsegs_.empty()) dfly_.hidden(R - head_rows, head_rows, fin_, stream_);   // DFLY HOOK
+-            else   // a batch's head runs every row: each conversation's drafter its segment's head rows
+-                for (const Seg& sg : bsegs_)
+-                    sg.s->dfly_.hidden(sg.rows - sg.head, sg.head, fin_ + (size_t) (sg.row0 + sg.rows - sg.head) * E, stream_);
++            if (!full_decode_building_) {
++                if (bsegs_.empty()) dfly_.hidden(R - head_rows, head_rows, fin_, stream_);
++                else
++                    for (const Seg& sg : bsegs_)
++                        sg.s->dfly_.hidden(sg.rows - sg.head, sg.head,
++                                          fin_ + (size_t)(sg.row0 + sg.rows - sg.head) * E, stream_);
++            }
+             const DevTensor* head = m_.tensor("output.weight");
+             if (capture_ && capture_->dumping()) {
+                 capture_->layer(g_.n_layers);
+                 capture_->name(head, "output.weight");
+             }
+             gemm(head, fin_, logits_, E, g_.n_vocab, head_rows);
+-            if (capture_ && capture_->argmaxing()) capture_argmax(R);
++            if (!full_decode_building_ && capture_ && capture_->argmaxing()) capture_argmax(R);
+             if (!m_.diag_dump().empty()) {
+                 dump("result_norm", fin_, (int64_t) head_rows * E);
+                 dump("result_output", logits_, (int64_t) head_rows * g_.n_vocab);
+             }
+             last_rows_ = head_rows;
+         }
++        return true;
++        };
++        if (full_graph) {
++            ring_join();
++            ring_layer_[0] = ring_layer_[1] = -1;
++            if (!full_decode_graph(R, pos0, tokens, forward, err)) return false;
++            last_rows_ = head_rows;
++            if (capture_ && capture_->argmaxing()) capture_argmax(R);
++        } else if (!forward()) return false;
+         if (capture_ && !capture_->finish()) {
+             err = capture_->error();
+             return false;

@@ -1,0 +1,79 @@
+{
+  "repo": "jesdga/Hy4-flash-Basalt",
+  "filename": "Hy4-flash-NVFP4.basalt",
+  "revision": "598f2ceedba9e1e5821dcb1c83e8530707069928",
+  "expected_bytes": 158746168309,
+  "note": "Full-file SHA256 applies only to a complete official pack that still contains the upstream experts section. This deployment sparsely skips that section and overlays self-quantized NVFP4 layers via own-experts.manifest; verify non-expert section SHA256s instead.",
+  "sections": {
+    "tokenizer/chat_template.jinja": {
+      "offset": 2097152,
+      "bytes": 17250,
+      "sha256": "63ddd5de294df36f10c8f2c8e5f7b2a9dc2011c8481335422f04554256aee4ad"
+    },
+    "tokenizer/merges.txt": {
+      "offset": 4194304,
+      "bytes": 1409228,
+      "sha256": "fd62cf9ad198e3252758cda475c00ac2e2398974d666064af81811bdfff5ea19"
+    },
+    "tokenizer/token_type.json": {
+      "offset": 6291456,
+      "bytes": 362496,
+      "sha256": "7764d59fe6e3932ccf7e1d648480b49d7a94070259e7d9b00a1664253b378396"
+    },
+    "tokenizer/tokenizer.json": {
+      "offset": 8388608,
+      "bytes": 589,
+      "sha256": "3086b58a1c3e6dbfb6f4885ad481f7949bee00945eda110051fa684852986b7e"
+    },
+    "tokenizer/vocab.json": {
+      "offset": 10485760,
+      "bytes": 2539749,
+      "sha256": "ad6c0cb94e4ec278a1ad22f3dcca53c5a5a0a07f14ae04002de1c6648bc6d0c6"
+    },
+    "dense": {
+      "offset": 14680064,
+      "bytes": 1039115904,
+      "sha256": "d61788dc3d2b3e1fea0c0e7a828839bf60bdfa2be72b7127c0c6c6d221ec1298"
+    },
+    "dense.index": {
+      "offset": 1054867456,
+      "bytes": 103297,
+      "sha256": "a7140432fc6f1aff13d320d41a13af364b83738014c642845083f4ab091341d8"
+    },
+    "experts": {
+      "offset": 1056964608,
+      "bytes": 83576037376,
+      "sha256": "80e76fd86b95fd5358905518dcb816bf49726d52abd70e0d8e058344427f522a"
+    },
+    "experts.layout": {
+      "offset": 84634763264,
+      "bytes": 1307,
+      "sha256": "ef4df91e81bb07f97bf26b55335ee975c2a73e20d51a35a6b95de372bd7943c6"
+    },
+    "gguf": {
+      "offset": 84636860416,
+      "bytes": 8003244544,
+      "sha256": "64fd2f4a965a252fbf0af6bebb6059c98b4789161ac283de65352976f6bf85a7"
+    },
+    "engram": {
+      "offset": 92641689600,
+      "bytes": 63360615936,
+      "sha256": "edaaac03d8245a290a7318e985d4bdb8102a57e924f453931a398dc9e41f9eee"
+    },
+    "vision/mmproj": {
+      "offset": 156002942976,
+      "bytes": 1044397760,
+      "sha256": "ab224ea8a1d7b43d7a0a36750d932a12738b741c21e9e06043025ae806426c5a"
+    },
+    "dfly": {
+      "offset": 157049421824,
+      "bytes": 1691383474,
+      "sha256": "4db6be27134aafdefab84ba28e4f4ac912d39216753d26108d2e0533fec8530d"
+    },
+    "meta": {
+      "offset": 158741823488,
+      "bytes": 4344821,
+      "sha256": "9f5b71de33f939630606ea7921fb1b85c5bd7664953b408b87f3b33b435fc7bc"
+    }
+  }
+}

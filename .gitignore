@@ -1,0 +1,17 @@
+# Prebuilt engine is shipped as GitHub Release v1.0.0, not in git
+engine/bin/basalt
+engine/bin/basalt.sha256
+
+# Model weight blobs (published later on ModelScope / Hugging Face)
+model/**/*.nvfp4
+model/**/*.fp8
+model/**/*.basalt
+model/Hy4-flash-NVFP4.basalt*
+model/own-experts.manifest
+
+# Local / generated
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+*.log

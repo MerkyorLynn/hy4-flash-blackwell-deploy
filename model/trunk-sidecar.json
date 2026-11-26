@@ -1,0 +1,12 @@
+{
+  "filename": "fp8-trunk/trunk.fp8",
+  "index": "fp8-trunk/trunk.tsv",
+  "pack_sidecar_bin": "Hy4-flash-NVFP4.basalt.trunk-fp8.bin",
+  "pack_sidecar_tsv": "Hy4-flash-NVFP4.basalt.trunk-fp8.tsv",
+  "bytes": 5536399872,
+  "sha256": "652a16b529db9bdc9e8d21eb04e4723756fa0dc56f749bfb56d1c446439559e8",
+  "index_sha256": "f5ccdd352fd4ae6d5dc1de7556b5ae7730e0fa1c858db4614c96445b3c639895",
+  "format": "E4M3FN with FP32 per-output-row scales",
+  "tensors": 418,
+  "layers": 42
+}

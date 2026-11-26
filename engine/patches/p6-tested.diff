@@ -1,0 +1,269 @@
+diff --git a/include/basalt/models/hy4flash/kernels.hpp b/include/basalt/models/hy4flash/kernels.hpp
+index c1c04a6..d4ec6af 100644
+--- a/include/basalt/models/hy4flash/kernels.hpp
++++ b/include/basalt/models/hy4flash/kernels.hpp
+@@ -90,7 +90,8 @@ void mla_query_batched(const void* w_kb, const float* q, const float* kv_raw, co
+                        const MlaF16Caches& caches, void* stream);
+ void mla_attend_batched(const float* qcur, const MlaF16Caches& caches, const RowSpans& spans,
+                         int n_tok, const float* sinks, const MlaArgs& a, int ring,
+-                        int max_cells, void* work, float* o_lat, void* stream);
++                        int max_cells, void* work, float* o_lat, void* stream,
++                        const int32_t* host_counts = nullptr);
+ 
+ /// ids[h * rows + t] = t * heads + h: the (token, head) rows of a [token][head][k] array in head-major order; bounds[h] = h * rows
+ /// for h <= heads (each head an "expert" of an MMQ product).
+diff --git a/src/models/hy4flash/kernels/mla.cu b/src/models/hy4flash/kernels/mla.cu
+index 8b803db..5e8bce8 100644
+--- a/src/models/hy4flash/kernels/mla.cu
++++ b/src/models/hy4flash/kernels/mla.cu
+@@ -380,18 +380,28 @@ __device__ __forceinline__ int span_cell(const RowSpans& r, int ring, int t, int
+ // A block per (chunk of mqa::kChunk cells, HB heads, row): the chunk's scores, softmax statistics and weighted sum into the
+ // workspace; the last of a (row, head group)'s chunks to finish merges them with the sink into o_lat, in chunk order (the
+ // same bits whichever block is last). The counters return to zero.
+-template <class R, int HB, bool Batched>
++struct DecodeChunkEnds {
++    int ends[kAttTok]{};
++};
++
++template <class R, int HB, bool Batched, bool Compact = false>
+ __global__ void __launch_bounds__(mqa::kThreads) attend_kernel(const float* __restrict__ qcur, const uint8_t* __restrict__ cache, RowSpans r, int ring,
+                                                                const float* __restrict__ sinks, int heads, float scale, int max_ch,
+                                                                float* __restrict__ ml, float* __restrict__ op, int* __restrict__ counters,
+-                                                               float* __restrict__ o_lat, MlaF16Caches caches) {
++                                                               float* __restrict__ o_lat, MlaF16Caches caches, DecodeChunkEnds rows = {}) {
+     constexpr int W = mqa::kLatent + 64;
+     __shared__ float4 qs[HB * W / 4];
+     static_assert(mqa::merge_scratch_floats(HB, kMaxChunks) <= HB * W, "the merge's scratch fits the query rows");
+     __shared__ __align__(16) float sc[HB][mqa::kChunk];
+     __shared__ int rowid[mqa::kChunk];
+     __shared__ int last;
+-    const int c = blockIdx.x, g = blockIdx.y, t = blockIdx.z, tid = threadIdx.x;
++    int c = blockIdx.x, t = blockIdx.z;
++    const int g = blockIdx.y, tid = threadIdx.x;
++    if constexpr (Compact) {
++#pragma unroll
++        for (int row = 0; row < kAttTok - 1; ++row) t += c >= rows.ends[row];
++        if (t > 0) c -= rows.ends[t - 1];
++    }
+     const int n = r.counts[t], n_ch = max(1, (n + mqa::kChunk - 1) / mqa::kChunk);
+     if (c >= n_ch) return;
+     const int head0 = g * HB;
+@@ -682,7 +692,7 @@ int sm_count() {
+ 
+ template <typename C, bool Batched = false>
+ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok, const float* sinks, const MlaArgs& a, int ring,
+-                 int max_cells, void* work, float* o_lat, void* stream, MlaF16Caches caches = {}) {
++                 int max_cells, void* work, float* o_lat, void* stream, MlaF16Caches caches = {}, const int32_t* host_counts = nullptr) {
+     if (a.rank != mqa::kLatent || a.rope != 64 || a.heads % 8) throw std::invalid_argument("mla_attend: a 512 + 64 row and heads in eights");
+     cudaStream_t st = (cudaStream_t) stream;
+     if constexpr (!std::is_same_v<C, float>) {
+@@ -719,6 +729,27 @@ void attend_impl(const float* qcur, const C* cache, const RowSpans& r, int n_tok
+         if (r.cells) rt.cells = r.cells + (size_t) t0 * r.cells_stride;
+         const float* q = qcur + (size_t) t0 * a.heads * (mqa::kLatent + 64);
+         float* o = o_lat + (size_t) t0 * a.heads * mqa::kLatent;
++        if constexpr (Batched) {
++            if (host_counts && T > 1) {
++                DecodeChunkEnds tile_rows;
++                int total = 0;
++                for (int t = 0; t < T; ++t) {
++                    total += chunks_of(host_counts[t0 + t]);
++                    tile_rows.ends[t] = total;
++                }
++                for (int t = T; t < kAttTok; ++t) tile_rows.ends[t] = total;
++                // Keep each row's 64-cell tiles and merge indices. Skip only empty blocks.
++                if (max_ch * T - total >= T) {
++                    if (total * (a.heads / 8) <= sm_count() || a.heads % 16)
++                        attend_kernel<R, 8, Batched, true><<<dim3(total, a.heads / 8), mqa::kThreads, 0, st>>>(
++                            q, (const uint8_t*) cache, rt, ring, sinks, a.heads, a.scale, max_ch, ml, op, counters, o, caches, tile_rows);
++                    else
++                        attend_kernel<R, 16, Batched, true><<<dim3(total, a.heads / 16), mqa::kThreads, 0, st>>>(
++                            q, (const uint8_t*) cache, rt, ring, sinks, a.heads, a.scale, max_ch, ml, op, counters, o, caches, tile_rows);
++                    continue;
++                }
++            }
++        }
+         // 8 heads a block while the launch fits one block per SM, else 16; the heads of a block share no sums, so both give
+         // the same bits
+         if (max_ch * (a.heads / 8) * T <= sm_count() || a.heads % 16)
+@@ -752,9 +783,9 @@ void mla_query_batched(const void* w_kb, const float* q, const float* kv_raw, co
+ 
+ void mla_attend_batched(const float* qcur, const MlaF16Caches& caches, const RowSpans& spans,
+                         int n_tok, const float* sinks, const MlaArgs& a, int ring,
+-                        int max_cells, void* work, float* o_lat, void* stream) {
++                        int max_cells, void* work, float* o_lat, void* stream, const int32_t* host_counts) {
+     if (n_tok < 1 || n_tok > kAttTok) throw std::invalid_argument("mla_attend_batched: 1 to 8 rows");
+-    attend_impl<uint16_t, true>(qcur, nullptr, spans, n_tok, sinks, a, ring, max_cells, work, o_lat, stream, caches);
++    attend_impl<uint16_t, true>(qcur, nullptr, spans, n_tok, sinks, a, ring, max_cells, work, o_lat, stream, caches, host_counts);
+ }
+ 
+ void head_major_ids(int32_t* ids, int32_t* bounds, int heads, int rows, void* stream) {
+diff --git a/src/models/hy4flash/session.cpp b/src/models/hy4flash/session.cpp
+index 9858101..cf5a191 100644
+--- a/src/models/hy4flash/session.cpp
++++ b/src/models/hy4flash/session.cpp
+@@ -108,6 +108,7 @@ struct Bufs {
+           *pair_rows = nullptr, *h_erows = nullptr, *h_e = nullptr, *h_evalid = nullptr;
+     int32_t *icells = nullptr, *meta_d = nullptr, *meta_h = nullptr, *ids = nullptr, *pair_map = nullptr, *pair_ident = nullptr,
+             *mmq_ident = nullptr;
++    int32_t *swa_decode_dev = nullptr, *swa_decode_host = nullptr;
+     void* mmq_xq = nullptr;
+     void release() {
+         for (void* p : dev) cudaFree(p);
+@@ -458,6 +459,10 @@ public:
+         // a layer's steps each have their own: the copy of step 0's spans is still queued when the host writes step 1's
+         b.steps = (R + A - 1) / A;
+         b.meta_h = (int32_t*) pin((int64_t) g_.n_layers * b.steps * 4 * A);
++        if (mla_tail_ && R <= kMaxWindow) {
++            b.swa_decode_dev = (int32_t*) f(4 * kMaxWindow);
++            b.swa_decode_host = (int32_t*) pin(4 * kMaxWindow);
++        }
+         // gate/up products of the dense layer (A rows of n_ff), of the shared expert (R rows of the expert width) and of a prompt
+         // launch (kLaunchRows rows of twice the expert width); the SwiGLU outputs likewise
+         const int64_t gu_n = std::max<int64_t>({2 * (int64_t) A * g_.n_ff, 2 * (int64_t) R * g_.n_ff_exp, 2 * (int64_t) kLaunchRows * g_.n_ff_exp});
+@@ -505,6 +510,8 @@ public:
+         X_ = b.X; Xn_ = b.Xn; coef_ = b.coef; hcws_ = b.hcws; e_ = b.e; cur_ = b.cur; xn_ = b.xn; attn_ = b.attn; attn_raw_ = b.attn_raw;
+         mlp_ = b.mlp; mlp2_ = b.mlp2; qa_ = b.qa; qan_ = b.qan; q_ = b.q; kvraw_ = b.kvraw; qabs_ = b.qabs; qcur_ = b.qcur;
+         olat_ = b.olat; vout_ = b.vout; gate_ = b.gate; ik_ = b.ik; ikn_ = b.ikn; ivt_ = b.ivt; igt_ = b.igt; iq_ = b.iq; iw_ = b.iw;
++        swa_decode_d_ = b.swa_decode_dev;
++        swa_decode_h_ = b.swa_decode_host;
+         icells_ = b.icells; meta_d_ = b.meta_d; meta_h_ = b.meta_h; gu_ = b.gu; h_ = b.h; rlog_ = b.rlog; rw_ = b.rw; ids_ = b.ids;
+         xlat_ = b.xlat; lat_out_ = b.lat_out; moe_out_ = b.moe_out; sh_ = b.sh; erows_ = b.erows; ekv_ = b.ekv; evalid_ = b.evalid;
+         pair_rows_ = b.pair_rows; pair_map_ = b.pair_map; pair_ident_ = b.pair_ident; mmq_ident_ = b.mmq_ident; mmq_xq_ = b.mmq_xq;
+@@ -1368,14 +1375,17 @@ private:
+         }
+         if (!(phases & (kCells | kOutput | kAttend))) return true;
+         // the cells each row attends
+-        int32_t* meta = meta_h_ + ((size_t) l * steps_ + step) * 4 * arows_;   // firsts, counts, fill, positions
+-        int32_t *firsts = meta, *counts = meta + arows_, *fill = meta + 2 * arows_, *posv = meta + 3 * arows_;
++        const bool shared_swa = graphs_ && swa && swa_decode_d_ && step == 0 && R <= kMaxWindow && g_.window > 0;
++        const int stride = shared_swa ? kMaxWindow : arows_;
++        int32_t* const decode_meta = shared_swa ? swa_decode_d_ : meta_d_;
++        int32_t* const meta = shared_swa ? swa_decode_h_ : meta_h_ + ((size_t) l * steps_ + step) * 4 * arows_;
++        int32_t *firsts = meta, *counts = meta + stride, *fill = meta + 2 * stride, *posv = meta + 3 * stride;
+         bool selecting = false;
+         std::vector<int> pools_of(R, 0);
+         const int keep = g_.idx_top_k / g_.idx_pool - (g_.idx_select_tail ? 1 : 0);
+-        if ((phases & kCells) && (phases & kDevMeta) && swa) {
+-            swa_meta(pos_d_, R, g_.window, arows_, meta_d_, stream_);
+-        } else if (phases & kCells) {   // the cells and positions: a window replays only what comes before and after
++        if (!shared_swa && (phases & kCells) && (phases & kDevMeta) && swa) {
++            swa_meta(pos_d_, R, g_.window, arows_, decode_meta, stream_);
++        } else if (!shared_swa && (phases & kCells)) {   // the cells and positions: a window replays only what comes before and after
+             for (int t = 0; t < R; ++t) posv[t] = (int32_t) row_pos(pos0, t);
+             if (swa) {
+                 for (int t = 0; t < R; ++t) {
+@@ -1399,7 +1409,7 @@ private:
+                     }
+                 }
+             }
+-            put_i32(meta_d_, meta, (size_t) 4 * arows_);
++            put_i32(decode_meta, meta, (size_t) 4 * arows_);
+         }
+         const int ring = swa ? swa_ring() : 0;
+         const bool f8 = !swa && fp8();
+@@ -1422,7 +1432,7 @@ private:
+             const void* kb = T(l, "attn_k_b.weight")->ptr;
+             if (!batch || verify_batch) each_seg(pos0, R, [&](const Seg& sg) {
+                 uint8_t* cache = sg.s->cache_[(size_t) l];
+-                const int32_t* pos_d = meta_d_ + 3 * arows_ + sg.row0;
++                const int32_t* pos_d = decode_meta + 3 * stride + sg.row0;
+                 const float *q = q_ + (size_t) sg.row0 * H * g_.qk_dim, *kv = kvraw_ + (size_t) sg.row0 * kRowWidth;
+                 float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
+                 if (f8) mla_query(kb, q, kv, kvn, a, pos_d, sg.rows, ring, qc, cache, stream_);
+@@ -1434,7 +1444,7 @@ private:
+                     capture_->tensor("mla_query_reference", qcur_, 'f', R, H * kRowWidth, stream_);
+                     capture_mla_cache(caches, posv, ring, R, "mla_cache_reference.");
+                 }
+-                mla_query_batched(kb, q_, kvraw_, kvn, a, meta_d_ + 3 * arows_, R, ring, qcur_, caches, stream_);
++                mla_query_batched(kb, q_, kvraw_, kvn, a, decode_meta + 3 * stride, R, ring, qcur_, caches, stream_);
+                 if (verify_batch) capture_mla_cache(caches, posv, ring, R, "mla_cache.");
+             }
+         } else {
+@@ -1484,12 +1494,12 @@ private:
+             if (!batch || verify_batch) each_seg(pos0, R, [&](const Seg& sg) {
+                 const uint8_t* cache = sg.s->cache_[(size_t) l];
+                 RowSpans rs;
+-                rs.firsts = meta_d_ + sg.row0;
+-                rs.counts = meta_d_ + arows_ + sg.row0;
++                rs.firsts = decode_meta + sg.row0;
++                rs.counts = decode_meta + stride + sg.row0;
+                 if (!swa) {
+                     rs.cells = icells_ + (size_t) sg.row0 * cells_stride_;
+                     rs.cells_stride = cells_stride_;
+-                    rs.fill = meta_d_ + 2 * arows_ + sg.row0;
++                    rs.fill = decode_meta + 2 * stride + sg.row0;
+                 }
+                 const float* qc = qcur_ + (size_t) sg.row0 * H * kRowWidth;
+                 float* ol = olat_ + (size_t) sg.row0 * H * rank;
+@@ -1500,15 +1510,16 @@ private:
+             if (batch) {
+                 if (verify_batch) capture_->tensor("mla_latent_reference", olat_, 'f', R, H * rank, stream_);
+                 RowSpans rs;
+-                rs.firsts = meta_d_;
+-                rs.counts = meta_d_ + arows_;
++                rs.firsts = decode_meta;
++                rs.counts = decode_meta + stride;
+                 if (!swa) {
+                     rs.cells = icells_;
+                     rs.cells_stride = cells_stride_;
+-                    rs.fill = meta_d_ + 2 * arows_;
++                    rs.fill = decode_meta + 2 * stride;
+                 }
+                 const int span = std::min(max_cells(l), *std::max_element(counts, counts + R));
+-                mla_attend_batched(qcur_, caches, rs, R, sinks, a, ring, span, attw_, olat_, stream_);
++                const int32_t* sparse_counts = mla_tail_ && graphs_ && !swa ? counts : nullptr;
++                mla_attend_batched(qcur_, caches, rs, R, sinks, a, ring, span, attw_, olat_, stream_, sparse_counts);
+                 if (verify_batch) capture_->tensor("mla_latent", olat_, 'f', R, H * rank, stream_);
+             }
+         }
+@@ -3033,6 +3044,23 @@ private:
+         capture_->argmax(logits_, g_.n_vocab, prefixes, stream_);
+     }
+ 
++    void prepare_decode_swa(int R, int64_t pos0) {
++        if (!swa_decode_d_ || g_.window <= 0 || R > kMaxWindow) return;
++        if (bsegs_.empty()) {
++            swa_meta(pos_d_, R, g_.window, kMaxWindow, swa_decode_d_, stream_);
++            return;
++        }
++        for (int t = 0; t < R; ++t) {
++            const int64_t pos = row_pos(pos0, t);
++            const int64_t first = std::max<int64_t>(0, pos + 1 - g_.window);
++            swa_decode_h_[t] = (int32_t) first;
++            swa_decode_h_[kMaxWindow + t] = (int32_t) (pos + 1 - first);
++            swa_decode_h_[2 * kMaxWindow + t] = 0;
++            swa_decode_h_[3 * kMaxWindow + t] = (int32_t) pos;
++        }
++        put_i32(swa_decode_d_, swa_decode_h_, 4 * kMaxWindow);
++    }
++
+     bool run_body(const int32_t* tokens, int R, int64_t pos0, int head_rows, std::string& err) {
+         // Codec changes must be selected consistently for the entire window.
+         gpu_w4a16_ = R <= kMaxWindow && tier_ && sc_ && g_.n_expert == 512 && g_.n_used == 16 &&
+@@ -3073,6 +3101,7 @@ private:
+         if (graphs_) {   // the window's first position, for the graphs' row spans (sliding-window layers)
+             *pos_h_ = (int32_t) pos0;
+             cudaMemcpyAsync(pos_d_, pos_h_, 4, cudaMemcpyHostToDevice, stream_);
++            prepare_decode_swa(R, pos0);
+         }
+         fill_streams(e_, E, R, X_, stream_);
+         if (!m_.diag_dump().empty()) dump("hc_init", X_, (int64_t) R * 4 * E);
+@@ -3326,6 +3355,10 @@ private:
+         const char* value = std::getenv("HY4_TRUNK_CONCAT");
+         return value && std::strcmp(value, "1") == 0;
+     }();
++    const bool mla_tail_ = [] {
++        const char* value = std::getenv("HY4_MLA_TAIL");
++        return value && std::strcmp(value, "1") == 0;
++    }();
+     const bool batched_attn_ = [] {
+         const char* value = std::getenv("HY4_BATCHED_ATTN");
+         return value && std::strcmp(value, "1") == 0;
+@@ -3335,6 +3368,7 @@ private:
+     float *qa_ = nullptr, *qan_ = nullptr, *q_ = nullptr, *kvraw_ = nullptr, *qabs_ = nullptr, *qcur_ = nullptr, *olat_ = nullptr, *vout_ = nullptr, *gate_ = nullptr;
+     float *ik_ = nullptr, *ikn_ = nullptr, *ivt_ = nullptr, *igt_ = nullptr, *iq_ = nullptr, *iw_ = nullptr, *iscore_ = nullptr;
+     int32_t *iidx_meta_ = nullptr, *icells_ = nullptr, *meta_d_ = nullptr, *meta_h_ = nullptr;
++    int32_t *swa_decode_d_ = nullptr, *swa_decode_h_ = nullptr;
+     int32_t* pos_d_ = nullptr;   // a decode window's first position on the card (swa_meta reads it)
+     int32_t* pos_h_ = nullptr;   // its pinned host copy (a window ends synchronized, so the last copy has read it)
+     void* attw_ = nullptr;   // the chunked attention's workspace

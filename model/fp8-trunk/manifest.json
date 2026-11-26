@@ -1,0 +1,18 @@
+{
+  "files": {
+    "trunk.fp8": {
+      "bytes": 5536399872,
+      "sha256": "652a16b529db9bdc9e8d21eb04e4723756fa0dc56f749bfb56d1c446439559e8"
+    },
+    "trunk.tsv": {
+      "bytes": 23245,
+      "sha256": "f5ccdd352fd4ae6d5dc1de7556b5ae7730e0fa1c858db4614c96445b3c639895"
+    }
+  },
+  "format": "E4M3FN with FP32 per-output-row scales",
+  "layers": 42,
+  "model": "tencent/Hy4-flash",
+  "projections": 418,
+  "role": "FP8 trunk projection sidecar",
+  "source_revision": "d88c9dfd96ba4f2e6b92adba0b8e8f1c8696f959"
+}
