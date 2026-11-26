@@ -93,9 +93,14 @@ shm_free_gib() {
 
 check_shm() {
   mkdir -p "$SHM_DIR"
+  local fstype
+  fstype="$(df -T "$SHM_DIR" 2>/dev/null | awk 'NR==2{print $2}' || true)"
+  if [[ "${ALLOW_SSD_ENGRAM:-0}" != "1" && "$fstype" != "tmpfs" && "$fstype" != "ramfs" ]]; then
+    die "SHM_DIR ($SHM_DIR) is on '${fstype:-unknown}', NOT tmpfs/ramfs! Engram (~59 GiB) MUST live in RAM (/dev/shm), never on SSD (SSD mmap drops speed from ~91-296 to ~25-38 tok/s). Set SHM_DIR=/dev/shm/hy4 (or ALLOW_SSD_ENGRAM=1 to override)."
+  fi
   local free
   free="$(shm_free_gib)"
-  log "/dev/shm avail: ${free} GiB  (need ~${MIN_SHM_GIB} GiB for a sparse Engram-resident pack)"
+  log "SHM_DIR=$SHM_DIR (fs=${fstype:-tmpfs}) avail: ${free} GiB  (need ~${MIN_SHM_GIB} GiB for Engram-resident pack)"
   if [[ "${SKIP_SHM_CHECK:-0}" != "1" && "${free:-0}" -lt "$MIN_SHM_GIB" ]]; then
     local pack="$SHM_DIR/$PACK_NAME"
     if [[ -f "$pack" ]]; then
@@ -172,7 +177,8 @@ import hashlib, json, os, subprocess, sys, time
 from pathlib import Path
 meta, dest = Path(sys.argv[1]), Path(sys.argv[2])
 ref = json.loads(meta.read_text())
-url = f"https://huggingface.co/{ref['repo']}/resolve/{ref['revision']}/{ref['filename']}"
+hf_base = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
+url = f"{hf_base}/{ref['repo']}/resolve/{ref['revision']}/{ref['filename']}"
 total = int(ref["expected_bytes"])
 ex = ref["sections"]["experts"]
 e0, e1 = int(ex["offset"]), int(ex["offset"]) + int(ex["bytes"])
